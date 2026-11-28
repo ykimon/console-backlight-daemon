@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Turn off a laptop panel backlight after console idle time; wake on any input.
+
+Designed for TTY-only Linux systems (no display server), where the stock
+console blanking (kernel consoleblank= parameter / setterm --blank) may
+power the panel down and never wake it again on key presses. Observed on
+Intel graphics (i915drmfb, TigerLake eDP panel) with kernels 6.18+/7.0;
+similar DPMS wake failures were reported for amdgpu since 6.18.
+
+How it works
+------------
+* Watches raw input devices (INPUT_GLOB) with select(); no busy polling.
+* After IDLE_SECONDS without input events, writes 4 (FB_BLANK_POWERDOWN)
+  to the backlight's bl_power file. The display pipeline stays on (no
+  DPMS is involved), only the backlight is gated, so waking is reliable.
+* On any input event, restores the backlight with a sequence that
+  survives i915's asynchronous state application:
+  fb_blank unblank -> settle pause -> bl_power=0 -> re-assert brightness.
+* The kernel can re-register input devices (i8042/serio does this on some
+  laptops), which shows up as EOF on the evdev fd. Watched devices are
+  re-scanned and re-opened automatically.
+* Reading evdev does not consume input for other readers: the key press
+  that wakes the console also reaches the shell.
+
+All values are configurable through environment variables; see the
+systemd unit file.
+"""
+
+import glob
+import os
+import select
+import sys
+import time
+
+IDLE_SECONDS = int(os.environ.get("IDLE_SECONDS", "300"))
+RESCAN_INTERVAL = float(os.environ.get("RESCAN_INTERVAL", "5"))
+WAKE_SETTLE = float(os.environ.get("WAKE_SETTLE", "2"))
+EVENT_SIZE = 24  # sizeof(struct input_event) on 64-bit linux-gnu
+
+FB_BLANK = os.environ.get("FB_BLANK", "/sys/class/graphics/fb0/blank")
+INPUT_GLOB = os.environ.get("INPUT_GLOB", "/dev/input/event*")
+BACKLIGHT_GLOB = os.environ.get("BACKLIGHT_GLOB", "/sys/class/backlight/*")
+
+FB_BLANK_UNBLANK = 0   # FB_BLANK_UNBLANK
+FB_BLANK_POWERDOWN = 4  # FB_BLANK_POWERDOWN
+
+
+def log(msg):
+    print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
+
+
+def write_sys(path, value):
+    try:
+        with open(path, "w") as f:
+            f.write(str(value))
+        return True
+    except OSError as err:
+        print(f"error writing {path}: {err}", file=sys.stderr)
+        return False
+
+
+def bl_power_paths():
+    return glob.glob(os.path.join(BACKLIGHT_GLOB, "bl_power"))
+
+
+def brightness_paths():
+    return glob.glob(os.path.join(BACKLIGHT_GLOB, "brightness"))
+
+
+def read_brightness():
+    """Current brightness, or a sane fallback (max/3) if it reads as 0."""
+    paths = brightness_paths()
+    for b in paths:
+        try:
+            with open(b) as f:
+                val = f.read().strip()
+            if val.isdigit() and int(val) > 0:
+                return val
+        except (OSError, ValueError):
+            pass
+    for b in paths:
+        max_path = b.replace("brightness", "max_brightness")
+        try:
+            with open(max_path) as f:
+                return str(int(f.read().strip()) // 3)
+        except (OSError, ValueError):
+            pass
+    return "1"
+
+
+def wake_sequence(brightness):
+    """Bring the panel back from any state, including a stuck DPMS-off one.
+
+    i915 reapplies its saved power state asynchronously for up to a couple
+    of seconds after an fb_blank transition, so the steps need a settle
+    pause between them; otherwise the final bl_power=0 write gets reverted.
+    """
+    write_sys(FB_BLANK, FB_BLANK_UNBLANK)
+    time.sleep(WAKE_SETTLE)
+    for bl in bl_power_paths():
+        write_sys(bl, FB_BLANK_UNBLANK)
+    for b in brightness_paths():
+        write_sys(b, brightness)
+
+
+def rescan(watched):
+    """Open every INPUT_GLOB match that is not currently watched."""
+    for path in sorted(glob.glob(INPUT_GLOB)):
+        if path in watched:
+            continue
+        try:
+            f = open(path, "rb", buffering=0)
+            os.set_blocking(f.fileno(), False)
+            watched[path] = f
+        except OSError:
+            pass  # node may have vanished between glob and open; retried later
+
+
+def drain(f):
+    """Drain queued events. Returns False only on a real EOF (device gone).
+
+    Note: in non-blocking mode FileIO.read() returns None when no data is
+    available yet - that is NOT an EOF (a real EOF returns b'').
+    """
+    while True:
+        try:
+            data = f.read(EVENT_SIZE)
+        except BlockingIOError:
+            return True  # no more data right now
+        except OSError:
+            return False
+        if data is None:
+            return True  # no more data right now
+        if not data:
+            return False  # device disappeared
+
+
+def main():
+    brightness = read_brightness()
+    watched = {}  # path -> file object
+    last_count = -1
+    last_rescan = 0.0
+    last_input = time.monotonic()
+    off = False
+    rescan_due = True
+
+    # Restore the backlight on startup so the service self-heals a stuck
+    # state left over from before it was installed or restarted.
+    log(f"startup: restoring backlight, brightness={brightness}")
+    wake_sequence(brightness)
+
+    while True:
+        now = time.monotonic()
+        if rescan_due or (now - last_rescan) >= RESCAN_INTERVAL:
+            rescan(watched)
+            if len(watched) != last_count:
+                log(f"watching {len(watched)} input devices, idle timeout {IDLE_SECONDS}s")
+                last_count = len(watched)
+            last_rescan = now
+            rescan_due = False
+
+        if not watched:
+            time.sleep(1)
+            continue
+
+        readable, _, _ = select.select(list(watched.values()), [], [], 5)
+        now = time.monotonic()
+        got_input = False
+        for path, f in list(watched.items()):
+            if f not in readable:
+                continue
+            if drain(f):
+                got_input = True
+            else:
+                f.close()
+                del watched[path]
+                rescan_due = True
+                log(f"{path}: device gone, will reconnect")
+
+        if got_input:
+            if off:
+                wake_sequence(brightness)
+                off = False
+                log("input: backlight on")
+            last_input = now
+        elif not off and (now - last_input) >= IDLE_SECONDS:
+            for bl in bl_power_paths():
+                write_sys(bl, FB_BLANK_POWERDOWN)
+            off = True
+            log(f"idle {IDLE_SECONDS}s: backlight off")
+
+
+if __name__ == "__main__":
+    main()

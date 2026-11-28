@@ -1,0 +1,27 @@
+[Unit]
+Description=Console backlight: off after idle, wake on any input
+Documentation=https://github.com/ykimon/console-backlight-daemon
+After=multi-user.target
+
+[Service]
+Type=simple
+# Seconds of no input before the backlight is turned off
+Environment=IDLE_SECONDS=300
+# Seconds between input device re-scans (devices can be re-registered by the kernel)
+Environment=RESCAN_INTERVAL=5
+# Seconds to wait after fb_blank unblank before reasserting backlight state
+# (i915 applies power state asynchronously; increase if the wake sequence
+#  does not light up your panel)
+Environment=WAKE_SETTLE=2
+# fbdev blank control of the console framebuffer
+Environment=FB_BLANK=/sys/class/graphics/fb0/blank
+# Where to watch for input events
+Environment=INPUT_GLOB=/dev/input/event*
+# Which backlight devices to control
+Environment=BACKLIGHT_GLOB=/sys/class/backlight/*
+ExecStart=/usr/bin/python3 /usr/local/sbin/console-backlight-daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
